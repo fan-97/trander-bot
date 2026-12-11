@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"trader-bot/internal/market"
 )
@@ -42,11 +43,13 @@ const (
 )
 
 // Operand is a function call (Func != "") or a numeric constant (Const != nil).
-// Interval, set by an "@4h" suffix, makes a kline function read another
-// interval's last closed bar; empty means the rule's own interval.
+// Window holds a duration argument for time-windowed contract functions (zero
+// otherwise). Interval, set by an "@4h" suffix, makes a kline function read
+// another interval's last closed bar; empty means the rule's own interval.
 type Operand struct {
 	Func     string
 	Args     []float64
+	Window   time.Duration
 	Const    *float64
 	Interval market.Interval
 }
@@ -65,16 +68,29 @@ func (o Operand) On(def market.Interval) market.Interval {
 	return def
 }
 
-// contractArity lists contract-data functions (provided by the worker, not
-// kline indicators) with their argument counts.
-var contractArity = map[string]int{
-	"funding_rate":         0,
-	"mark_price":           0,
-	"oi":                   0,
-	"oi_change_pct":        1,
-	"long_short_ratio":     0,
-	"top_long_short_ratio": 0,
-	"liq_volume":           1,
+type argKind uint8
+
+const (
+	argNone argKind = iota
+	argCount
+	argWindow
+	argCountOrWindow
+)
+
+const (
+	minOIWindow = 5 * time.Minute
+	maxOIWindow = 30 * 24 * time.Hour
+)
+
+var contractSpec = map[string]argKind{
+	"funding_rate":         argNone,
+	"mark_price":           argNone,
+	"oi":                   argNone,
+	"oi_change_pct":        argCountOrWindow,
+	"oi_ratio":             argWindow,
+	"long_short_ratio":     argNone,
+	"top_long_short_ratio": argNone,
+	"liq_volume":           argCount,
 }
 
 // IsContract reports whether the operand is a contract-data function.
@@ -82,14 +98,27 @@ func (o Operand) IsContract() bool {
 	if o.Func == "" {
 		return false
 	}
-	_, ok := contractArity[o.Func]
+	_, ok := contractSpec[o.Func]
 	return ok
 }
 
 func fmtNum(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 
+func formatWindow(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "0m"
+	case d%(24*time.Hour) == 0:
+		return strconv.FormatInt(int64(d/(24*time.Hour)), 10) + "d"
+	case d%time.Hour == 0:
+		return strconv.FormatInt(int64(d/time.Hour), 10) + "h"
+	default:
+		return strconv.FormatInt(int64(d/time.Minute), 10) + "m"
+	}
+}
+
 // String returns the canonical text, e.g. "rsi(14)", "close", "-0.0005",
-// "ema(20)@4h".
+// "ema(20)@4h", "oi_ratio(15m)".
 func (o Operand) String() string {
 	if o.Interval != "" {
 		return o.Local().String() + "@" + string(o.Interval)
@@ -99,6 +128,9 @@ func (o Operand) String() string {
 			return ""
 		}
 		return fmtNum(*o.Const)
+	}
+	if o.Window > 0 {
+		return o.Func + "(" + formatWindow(o.Window) + ")"
 	}
 	if len(o.Args) == 0 {
 		return o.Func

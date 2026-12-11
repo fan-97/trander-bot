@@ -397,3 +397,133 @@ func TestRetryStartup_RecoversAfterTransientFailure(t *testing.T) {
 		t.Fatalf("err=%v attempts=%d, want nil after 3", err, n)
 	}
 }
+
+func TestE2E_OIRatioWarmupAndFire(t *testing.T) {
+	base := recordedClosedOpen
+	var histMu sync.Mutex
+	var histCalls int
+	var histPeriod, histLimit string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fapi/v1/exchangeInfo", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"symbols":[{"symbol":"BTCUSDT","contractType":"PERPETUAL","quoteAsset":"USDT","status":"TRADING"}]}`)
+	})
+	mux.HandleFunc("/fapi/v1/klines", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[]`)
+	})
+	mux.HandleFunc("/futures/data/openInterestHist", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		histMu.Lock()
+		histCalls++
+		histPeriod = q.Get("period")
+		histLimit = q.Get("limit")
+		histMu.Unlock()
+		rows := make([]map[string]any, 0, 5)
+		for i := 5; i >= 1; i-- {
+			rows = append(rows, map[string]any{
+				"symbol":          "BTCUSDT",
+				"sumOpenInterest": "10000",
+				"timestamp":       base.Add(-time.Duration(i) * 5 * time.Minute).UnixMilli(),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(rows)
+	})
+	mux.HandleFunc("/fapi/v1/openInterest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"symbol":"BTCUSDT","openInterest":"21000","time":%d}`, base.UnixMilli())
+	})
+	ls := func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `[{"symbol":"BTCUSDT","longShortRatio":"1.25","timestamp":%d}]`, base.UnixMilli())
+	}
+	mux.HandleFunc("/futures/data/globalLongShortAccountRatio", ls)
+	mux.HandleFunc("/futures/data/topLongShortPositionRatio", ls)
+	mux.HandleFunc("/market/stream", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := c.CloseRead(r.Context())
+		<-ctx.Done()
+	})
+	binanceSrv := httptest.NewServer(mux)
+	t.Cleanup(binanceSrv.Close)
+
+	tg := &fakeTelegram{}
+	tgSrv := httptest.NewServer(http.HandlerFunc(tg.handler))
+	t.Cleanup(tgSrv.Close)
+
+	cfg := fmt.Sprintf(`
+symbols: [BTCUSDT]
+rules:
+  - id: oi_surge_15m
+    interval: 5m
+    trigger: realtime
+    when: "oi_ratio(15m) >= 2"
+    cooldown: 1h
+    channels: [tg]
+channels:
+  tg:
+    type: telegram
+    params:
+      token: TESTTOKEN
+      chat_id: "42"
+      base_url: %s
+notify:
+  merge_window: 200ms
+  rate_per_minute: 20
+binance:
+  rest_url: %s
+  ws_url: ws://%s/market
+`, tgSrv.URL, binanceSrv.URL, strings.TrimPrefix(binanceSrv.URL, "http://"))
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &memSink{}
+	clk := shiftedClock{off: base.Add(90 * time.Second).Sub(time.Now())}
+	deps := Deps{
+		Clock: clk,
+		OpenStore: func(context.Context, string) (Store, error) {
+			return sink, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, cfgPath, "127.0.0.1:0", deps) }()
+
+	waitFor(t, 10*time.Second, "a Telegram message with oi_surge_15m", func() bool {
+		return len(tg.matching("oi_surge_15m")) >= 1
+	})
+	msg := tg.matching("oi_surge_15m")[0]
+	if !strings.Contains(msg, "BTCUSDT") || !strings.Contains(msg, "oi_ratio(15m)=2.1") {
+		t.Errorf("unexpected Telegram message: %q", msg)
+	}
+
+	waitFor(t, 5*time.Second, "the oi_surge_15m signal row in storage", func() bool {
+		return len(sink.signalRows("oi_surge_15m")) >= 1
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return within 10s of cancel")
+	}
+
+	histMu.Lock()
+	gotCalls, gotPeriod, gotLimit := histCalls, histPeriod, histLimit
+	histMu.Unlock()
+	if gotCalls != 1 || gotPeriod != "5m" || gotLimit != "5" {
+		t.Errorf("openInterestHist calls=%d period=%q limit=%q, want 1, 5m, 5", gotCalls, gotPeriod, gotLimit)
+	}
+	rows := sink.signalRows("oi_surge_15m")
+	if len(rows) != 1 || rows[0].Symbol != "BTCUSDT" || rows[0].Suppressed != "" {
+		t.Errorf("signal rows = %+v, want one delivered BTCUSDT row", rows)
+	}
+}

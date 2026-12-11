@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -13,6 +14,7 @@ import (
 func f(v float64) *float64 { return &v }
 
 func fn(name string, args ...float64) Operand { return Operand{Func: name, Args: args} }
+func wn(name string, d time.Duration) Operand { return Operand{Func: name, Window: d} }
 func cn(v float64) Operand                    { return Operand{Const: f(v)} }
 
 func at(o Operand, iv market.Interval) Operand { o.Interval = iv; return o }
@@ -33,6 +35,14 @@ func TestParseLeaf(t *testing.T) {
 		{"close() >= 5.5", Leaf{fn("close"), OpGTE, cn(5.5)}},
 		{"3 <= volume", Leaf{cn(3), OpLTE, fn("volume")}},
 		{"oi_change_pct(4) == 0", Leaf{fn("oi_change_pct", 4), OpEQ, cn(0)}},
+		{"oi_change_pct(15m) > 50", Leaf{wn("oi_change_pct", 15*time.Minute), OpGT, cn(50)}},
+		{"oi_ratio(5m) >= 2", Leaf{wn("oi_ratio", 5*time.Minute), OpGTE, cn(2)}},
+		{"oi_ratio(15m) >= 2", Leaf{wn("oi_ratio", 15*time.Minute), OpGTE, cn(2)}},
+		{"oi_ratio(1h) >= 2", Leaf{wn("oi_ratio", time.Hour), OpGTE, cn(2)}},
+		{"oi_ratio(4h) >= 2", Leaf{wn("oi_ratio", 4*time.Hour), OpGTE, cn(2)}},
+		{"oi_ratio(1d) >= 2", Leaf{wn("oi_ratio", 24*time.Hour), OpGTE, cn(2)}},
+		{"oi_ratio(30d) >= 2", Leaf{wn("oi_ratio", 30*24*time.Hour), OpGTE, cn(2)}},
+		{"cross_up(oi_ratio(15m), 2)", Leaf{wn("oi_ratio", 15*time.Minute), OpCrossUp, cn(2)}},
 		{"liq_volume(15) > 1000000", Leaf{fn("liq_volume", 15), OpGT, cn(1000000)}},
 		{"macd(12,26,9) > 0", Leaf{fn("macd", 12, 26, 9), OpGT, cn(0)}},
 		{"ema(20)@4h > ema(50)@4h", Leaf{at(fn("ema", 20), "4h"), OpGT, at(fn("ema", 50), "4h")}},
@@ -59,6 +69,11 @@ func TestParseLeaf_Errors(t *testing.T) {
 		"rsi(0) < 30", "rsi(-1) < 30", "rsi(1.5) < 30", "funding_rate(1) < 0", "oi_change_pct > 1",
 		"liq_volume(0) > 1", "", "rsi(14) = 30", "rsi(14 < 30", "rsi(x) < 30", "1e > 3",
 		"ema(20)@2h > 1", "ema(20)@ > 1", "close > 3@4h", "funding_rate@4h < 0", "ema(20)@4h@1h > 1",
+		"oi_ratio(1m) >= 2", "oi_ratio(0m) >= 2", "oi_ratio(31d) >= 2", "oi_ratio(4) >= 2",
+		"oi_ratio >= 2", "oi_ratio() >= 2", "oi_ratio(5m)@1h >= 2", "oi_ratio(5m, 15m) >= 2",
+		"rsi(5m) < 30", "close(0m) > 1", "oi_ratio(1.5h) >= 2", "oi_ratio(5s) >= 2",
+		"oi_change_pct(1m) > 10", "oi_change_pct(0m) > 10", "oi_change_pct(31d) > 10",
+		"liq_volume(5m) > 1000", "funding_rate(5m) < 0", "5m > 1", "oi_ratio(99999999999999999999d) >= 2",
 	} {
 		_, err := ParseLeaf(in)
 		if err == nil {
@@ -155,6 +170,12 @@ func TestOperand_StringAndIsContract(t *testing.T) {
 		{cn(30), "30", false},
 		{fn("funding_rate"), "funding_rate", true},
 		{fn("oi_change_pct", 4), "oi_change_pct(4)", true},
+		{wn("oi_change_pct", 15*time.Minute), "oi_change_pct(15m)", true},
+		{wn("oi_ratio", 5*time.Minute), "oi_ratio(5m)", true},
+		{wn("oi_ratio", 60*time.Minute), "oi_ratio(1h)", true},
+		{wn("oi_ratio", 90*time.Minute), "oi_ratio(90m)", true},
+		{wn("oi_ratio", 24*time.Hour), "oi_ratio(1d)", true},
+		{wn("oi_ratio", 30*24*time.Hour), "oi_ratio(30d)", true},
 		{fn("liq_volume", 15), "liq_volume(15)", true},
 	}
 	for _, tt := range tests {
@@ -246,5 +267,25 @@ all:
 	}
 	if Format(nil) != "" {
 		t.Error("nil")
+	}
+}
+
+func TestOIWindowNormalizationAndIntervals(t *testing.T) {
+	l1, err := ParseLeaf("oi_ratio(60m) >= 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l1.Left.String(); got != "oi_ratio(1h)" {
+		t.Errorf("60m normalized to %q, want oi_ratio(1h)", got)
+	}
+	l2, err := ParseLeaf("oi_ratio(24h) >= 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l2.Left.String(); got != "oi_ratio(1d)" {
+		t.Errorf("24h normalized to %q, want oi_ratio(1d)", got)
+	}
+	if ivs := Intervals(l1, l2); len(ivs) != 0 {
+		t.Errorf("OI window leaked into Intervals: %v", ivs)
 	}
 }

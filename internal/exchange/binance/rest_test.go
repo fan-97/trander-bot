@@ -490,3 +490,55 @@ func TestREST_Tickers24h(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestREST_OpenInterestHist(t *testing.T) {
+	var q atomicQuery
+	var body atomic.Value
+	body.Store(fmt.Sprintf(`[
+		{"symbol":"BTCUSDT","sumOpenInterest":"200.5","timestamp":%d},
+		{"symbol":"BTCUSDT","sumOpenInterest":"100.25","timestamp":%d}
+	]`, t0.Add(5*time.Minute).UnixMilli(), t0.UnixMilli()))
+
+	r := newTestREST(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/futures/data/openInterestHist" {
+			t.Errorf("path %s", req.URL.Path)
+		}
+		q.set(req.URL.Query())
+		fmt.Fprint(w, body.Load().(string))
+	}, 1200, clock.NewFake(t0))
+
+	ctx := context.Background()
+	got, err := r.OpenInterestHist(ctx, "BTCUSDT", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotQ := q.get()
+	if gotQ.Get("symbol") != "BTCUSDT" || gotQ.Get("period") != "5m" || gotQ.Get("limit") != "12" {
+		t.Fatalf("query %v", gotQ)
+	}
+	want := []market.OpenInterestEvent{
+		{Symbol: "BTCUSDT", Time: t0.UTC(), OI: 100.25},
+		{Symbol: "BTCUSDT", Time: t0.Add(5 * time.Minute).UTC(), OI: 200.5},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+
+	if _, err := r.OpenInterestHist(ctx, "BTCUSDT", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.get().Get("limit"); got != "30" {
+		t.Fatalf("default limit = %q, want 30", got)
+	}
+	if _, err := r.OpenInterestHist(ctx, "BTCUSDT", 9999); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.get().Get("limit"); got != "500" {
+		t.Fatalf("clamped limit = %q, want 500", got)
+	}
+
+	body.Store(`[{"symbol":"BTCUSDT","sumOpenInterest":"not-a-number","timestamp":1}]`)
+	if _, err := r.OpenInterestHist(ctx, "BTCUSDT", 5); err == nil {
+		t.Fatal("want error for malformed sumOpenInterest")
+	}
+}

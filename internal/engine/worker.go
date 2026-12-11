@@ -29,6 +29,7 @@ var newIndicator = indicator.New
 type ruleMeta struct {
 	contractOnly bool   // When references only contract operands
 	srcs         source // contract sources the rule reads
+	oiHorizon    time.Duration
 }
 
 // Worker evaluates every rule for one symbol. All state is owned by the
@@ -68,12 +69,23 @@ type Worker struct {
 	tried    map[market.Interval]bool // cold intervals whose history was already fetched
 	histCh   chan histResult
 	fetching bool
+
+	oiHistory      OIHistoryFunc
+	oiTriedHorizon time.Duration
+	oiHistCh       chan oiHistResult
+	oiFetching     bool
 }
 
 type histResult struct {
 	ivs  []market.Interval
 	hist map[market.Interval][]market.Kline
 	err  error
+}
+
+type oiHistResult struct {
+	prevHorizon time.Duration
+	pts         []market.OpenInterestEvent
+	err         error
 }
 
 // minStaleLag is the floor of staleLag.
@@ -102,6 +114,7 @@ func NewWorker(symbol string, cfg *config.Config, gate *signal.Gate, out chan<- 
 		cold:       map[market.Interval]bool{},
 		tried:      map[market.Interval]bool{},
 		histCh:     make(chan histResult, 1),
+		oiHistCh:   make(chan oiHistResult, 1),
 	}
 	w.setConfig(cfg)
 	return w
@@ -146,32 +159,106 @@ func (w *Worker) Warmup(history map[market.Interval][]market.Kline) {
 	w.primeGate(nil)
 }
 
+// WarmupOI seeds historical OI samples without emitting signals and primes
+// contract-only rules whose data is now ready so already-true conditions do
+// not re-fire on restart (R23).
+func (w *Worker) WarmupOI(pts []market.OpenInterestEvent) {
+	w.contract.oi.seed(pts)
+	w.primeGate(nil)
+}
+
+func (w *Worker) primeRule(r config.Rule, m ruleMeta) {
+	if r.When == nil || w.aggs[r.Interval] == nil {
+		return
+	}
+	if !m.contractOnly {
+		if _, ok := w.lastClosed[r.Interval]; !ok {
+			return
+		}
+	}
+	v := w.values(r.Interval, nil)
+	if r.Setup != nil {
+		// The gate only ever sees the folded result: start it at False.
+		w.primeSequence(r, v)
+		w.gate.Prime(r.ID, w.symbol, rule.False)
+		return
+	}
+	w.gate.Prime(r.ID, w.symbol, rule.Eval(r.When, v))
+}
+
 // primeGate evaluates the rules of ivs (nil: every rule) once on the
 // warmed-up state and seeds the gate with the result without emitting, so
 // conditions already true before a (re)start are not announced again (R23).
 // Rules whose data is not ready evaluate Unknown and are left unprimed.
 func (w *Worker) primeGate(ivs []market.Interval) {
-	for _, r := range w.rules {
-		if r.When == nil || w.aggs[r.Interval] == nil {
-			continue
+	for i, r := range w.rules {
+		if ivs != nil {
+			if w.meta[i].contractOnly {
+				continue
+			}
+			// A rule is re-primed when any interval it reads was just warmed: a
+			// 1h rule reading ema(20)@4h is primed once 4h history arrives.
+			if !slices.ContainsFunc(r.UsedIntervals(), func(iv market.Interval) bool { return slices.Contains(ivs, iv) }) {
+				continue
+			}
 		}
-		// A rule is re-primed when any interval it reads was just warmed: a
-		// 1h rule reading ema(20)@4h is primed once 4h history arrives.
-		if ivs != nil && !slices.ContainsFunc(r.UsedIntervals(), func(iv market.Interval) bool { return slices.Contains(ivs, iv) }) {
-			continue
-		}
-		if _, ok := w.lastClosed[r.Interval]; !ok {
-			continue
-		}
-		v := w.values(r.Interval, nil)
-		if r.Setup != nil {
-			// The gate only ever sees the folded result: start it at False.
-			w.primeSequence(r, v)
-			w.gate.Prime(r.ID, w.symbol, rule.False)
-			continue
-		}
-		w.gate.Prime(r.ID, w.symbol, rule.Eval(r.When, v))
+		w.primeRule(r, w.meta[i])
 	}
+}
+
+func (w *Worker) primeOIRules(prevHorizon time.Duration) {
+	for i, r := range w.rules {
+		m := w.meta[i]
+		if m.oiHorizon <= prevHorizon {
+			continue
+		}
+		if r.Setup != nil && w.seq[r.ID] != nil {
+			continue
+		}
+		if !m.contractOnly && r.Trigger == config.TriggerRealtime {
+			continue
+		}
+		w.primeRule(r, m)
+	}
+}
+
+func (w *Worker) oiTargetHorizon() time.Duration {
+	var target time.Duration
+	for _, m := range w.meta {
+		target = max(target, m.oiHorizon)
+	}
+	return target
+}
+
+func (w *Worker) fetchOI(ctx context.Context) {
+	if w.oiHistory == nil || w.oiFetching {
+		return
+	}
+	target := w.oiTargetHorizon()
+	if target <= w.oiTriedHorizon {
+		return
+	}
+	prev := w.oiTriedHorizon
+	w.oiTriedHorizon = target
+	w.oiFetching = true
+	go func() {
+		pts, err := w.oiHistory(ctx, w.symbol)
+		select {
+		case w.oiHistCh <- oiHistResult{prevHorizon: prev, pts: pts, err: err}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func (w *Worker) applyOIHistory(ctx context.Context, res oiHistResult) {
+	w.oiFetching = false
+	if res.err != nil {
+		w.log.Warn("engine: OI history for reloaded rules failed", "err", res.err)
+	} else {
+		w.contract.oi.seed(res.pts)
+		w.primeOIRules(res.prevHorizon)
+	}
+	w.fetchOI(ctx)
 }
 
 // fetchCold fetches history for the intervals gained on a reload, off the
@@ -283,9 +370,12 @@ func (w *Worker) Run(ctx context.Context, in <-chan market.Event, cfgs <-chan *c
 			if c != nil {
 				w.reconfigure(c)
 				w.fetchCold(ctx)
+				w.fetchOI(ctx)
 			}
 		case h := <-w.histCh:
 			w.applyHistory(ctx, h)
+		case oh := <-w.oiHistCh:
+			w.applyOIHistory(ctx, oh)
 		case ev, ok := <-in:
 			if !ok {
 				return nil
@@ -494,7 +584,8 @@ func (w *Worker) setConfig(cfg *config.Config) {
 			set[iv] = true
 		}
 	}
-	oiNeed, liqNeed := 0, time.Duration(0)
+	oiNeed := 0
+	var oiHorizon, liqNeed time.Duration
 	for i, r := range w.rules {
 		for _, iv := range r.UsedIntervals() {
 			if iv.Valid() {
@@ -510,8 +601,17 @@ func (w *Worker) setConfig(cfg *config.Config) {
 			}
 			m.srcs |= contractSource[o.Func]
 			switch o.Func {
+			case "oi_ratio":
+				if o.Window > 0 {
+					m.oiHorizon = max(m.oiHorizon, o.Window)
+					oiHorizon = max(oiHorizon, o.Window)
+				}
 			case "oi_change_pct":
-				if n, ok := posInt(o.Args); ok {
+				if o.Window > 0 {
+					m.oiHorizon = max(m.oiHorizon, o.Window)
+					oiHorizon = max(oiHorizon, o.Window)
+				} else if n, ok := posInt(o.Args); ok {
+					m.oiHorizon = max(m.oiHorizon, time.Duration(n+2)*5*time.Minute)
 					oiNeed = max(oiNeed, n+2)
 				}
 			case "liq_volume":
@@ -522,7 +622,7 @@ func (w *Worker) setConfig(cfg *config.Config) {
 		}
 		w.meta[i] = m
 	}
-	w.contract.size(oiNeed, liqNeed)
+	w.contract.size(oiNeed, oiHorizon, liqNeed)
 
 	targets := make([]market.Interval, 0, len(set))
 	for iv := range set {

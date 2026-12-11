@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -883,5 +884,241 @@ func TestWorker_RealtimeVolumeBreakout(t *testing.T) {
 	big.Close, big.High = 104, 104
 	if got = h.handle(t, big); len(got) != 0 {
 		t.Fatalf("re-fired while still true: %v", ids(got))
+	}
+}
+
+func oiEv(at time.Time, v float64) market.OpenInterestEvent {
+	return market.OpenInterestEvent{Symbol: sym, Time: at, OI: v}
+}
+
+func TestWorker_OIRatioWindows(t *testing.T) {
+	t.Run("5m_threshold_and_gap", func(t *testing.T) {
+		h := newHarness(t, parseCfg(t, `{id: oi5, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(5m) >= 2", channels: [tg]}`))
+		if got := h.handle(t, oiEv(t0, 100)); len(got) != 0 {
+			t.Fatalf("fired with 1 sample: %v", ids(got))
+		}
+		if got := h.handle(t, oiEv(t0.Add(5*time.Minute), 199)); len(got) != 0 {
+			t.Fatalf("fired below 2x: %v", ids(got))
+		}
+		if got := h.handle(t, oiEv(t0.Add(15*time.Minute), 1000)); len(got) != 0 {
+			t.Fatalf("fired across a 10m gap: %v", ids(got))
+		}
+		got := h.handle(t, oiEv(t0.Add(20*time.Minute), 2000))
+		if len(got) != 1 || got[0].RuleID != "oi5" || !strings.Contains(got[0].Detail, "oi_ratio(5m)=2 >= 2") {
+			t.Fatalf("want 5m 2x fire, got %+v", got)
+		}
+	})
+
+	t.Run("15m_gradual_and_jitter", func(t *testing.T) {
+		h := newHarness(t, parseCfg(t, `{id: oi15, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(15m) >= 2", channels: [tg]}`))
+		if got := h.handle(t,
+			oiEv(t0, 100),
+			oiEv(t0.Add(5*time.Minute+30*time.Second), 150),
+			oiEv(t0.Add(10*time.Minute-20*time.Second), 300),
+		); len(got) != 0 {
+			t.Fatalf("fired with <15m history: %v", ids(got))
+		}
+		got := h.handle(t, oiEv(t0.Add(15*time.Minute+40*time.Second), 210))
+		if len(got) != 1 || !strings.Contains(got[0].Detail, "oi_ratio(15m)=2.1 >= 2") {
+			t.Fatalf("want 15m fire with jitter, got %+v", got)
+		}
+	})
+
+	t.Run("1h_gradual_doubling", func(t *testing.T) {
+		h := newHarness(t, parseCfg(t, `{id: oi1h, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(1h) >= 2", channels: [tg]}`))
+		for i := 0; i < 12; i++ {
+			if got := h.handle(t, oiEv(t0.Add(time.Duration(i)*5*time.Minute), 100+float64(i)*8)); len(got) != 0 {
+				t.Fatalf("fired at step %d before 1h: %v", i, ids(got))
+			}
+		}
+		got := h.handle(t, oiEv(t0.Add(time.Hour), 205))
+		if len(got) != 1 || !strings.Contains(got[0].Detail, "oi_ratio(1h)=2.05 >= 2") {
+			t.Fatalf("want 1h fire, got %+v", got)
+		}
+	})
+}
+
+func TestWorker_OIRatioCrossUp(t *testing.T) {
+	h := newHarness(t, parseCfg(t, `{id: x, interval: 5m, trigger: realtime, cooldown: 0s, when: "cross_up(oi_ratio(15m), 2)", channels: [tg]}`))
+	for i, v := range []float64{100, 100, 100, 150} {
+		if got := h.handle(t, oiEv(t0.Add(time.Duration(i)*5*time.Minute), v)); len(got) != 0 {
+			t.Fatalf("fired early at %d: %v", i, ids(got))
+		}
+	}
+	got := h.handle(t, oiEv(t0.Add(20*time.Minute), 220))
+	if len(got) != 1 || got[0].RuleID != "x" {
+		t.Fatalf("want cross_up fire, got %+v", got)
+	}
+	if got := h.handle(t, oiEv(t0.Add(25*time.Minute), 250)); len(got) != 0 {
+		t.Fatalf("re-fired after crossing: %v", ids(got))
+	}
+}
+
+func TestWorker_OIChangePctDurationAndLegacy(t *testing.T) {
+	h := newHarness(t, parseCfg(t,
+		`{id: dur, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_change_pct(15m) >= 100", channels: [tg]}`,
+		`{id: leg, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_change_pct(2) >= 100", channels: [tg]}`,
+	))
+	got := h.handle(t,
+		oiEv(t0, 100),
+		oiEv(t0.Add(5*time.Minute), 100),
+		oiEv(t0.Add(10*time.Minute), 210),
+	)
+	if len(got) != 1 || got[0].RuleID != "leg" {
+		t.Fatalf("want only legacy fire at 10m, got %v", ids(got))
+	}
+	got = h.handle(t, oiEv(t0.Add(15*time.Minute), 220))
+	if len(got) != 1 || got[0].RuleID != "dur" || !strings.Contains(got[0].Detail, "oi_change_pct(15m)=120 >= 100") {
+		t.Fatalf("want duration fire at 15m, got %+v", got)
+	}
+}
+
+func TestWorker_WarmupOIPrimesGate(t *testing.T) {
+	cfg := parseCfg(t,
+		`{id: oi15, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(15m) >= 2", channels: [tg]}`,
+		`{id: fr, interval: 5m, trigger: realtime, cooldown: 0s, when: "funding_rate < -0.0005", channels: [tg]}`,
+	)
+	h := newHarness(t, cfg)
+	h.w.WarmupOI([]market.OpenInterestEvent{
+		oiEv(t0, 100),
+		oiEv(t0.Add(5*time.Minute), 100),
+		oiEv(t0.Add(10*time.Minute), 100),
+		oiEv(t0.Add(15*time.Minute), 220),
+	})
+	if got := h.drain(); len(got) != 0 {
+		t.Fatalf("WarmupOI emitted signals: %v", ids(got))
+	}
+	if got := h.handle(t, oiEv(t0.Add(20*time.Minute), 230)); len(got) != 0 {
+		t.Fatalf("re-fired already-true OI rule after restart: %v", ids(got))
+	}
+	if got := h.handle(t, oiEv(t0.Add(25*time.Minute), 150)); len(got) != 0 {
+		t.Fatalf("fired below 2x: %v", ids(got))
+	}
+	if got := h.handle(t, oiEv(t0.Add(30*time.Minute), 450)); len(got) != 1 || got[0].RuleID != "oi15" {
+		t.Fatalf("did not fire on False->True edge: %v", ids(got))
+	}
+	if got := h.handle(t, market.MarkPriceEvent{Symbol: sym, Time: t0.Add(30 * time.Minute), MarkPrice: 100, FundingRate: -0.001}); len(got) != 1 || got[0].RuleID != "fr" {
+		t.Fatalf("funding rule should fire on first live event, got %v", ids(got))
+	}
+
+	h2 := newHarness(t, cfg)
+	h2.w.WarmupOI([]market.OpenInterestEvent{
+		oiEv(t0, 100),
+		oiEv(t0.Add(5*time.Minute), 100),
+		oiEv(t0.Add(10*time.Minute), 100),
+		oiEv(t0.Add(15*time.Minute), 110),
+	})
+	if got := h2.handle(t, oiEv(t0.Add(20*time.Minute), 210)); len(got) != 1 || got[0].RuleID != "oi15" {
+		t.Fatalf("want live 2x fire after flat warmup, got %v", ids(got))
+	}
+}
+
+func TestContract_OISeedAddAndTrim(t *testing.T) {
+	var s oiSeries
+	s.setLimits(0, 48*time.Hour)
+	s.add(t0.Add(10*time.Minute), 120, t0)
+	s.add(t0.Add(5*time.Minute), 999, t0)
+	s.add(t0.Add(10*time.Minute), 125, t0)
+	s.add(time.Time{}, 130, t0.Add(15*time.Minute))
+	if len(s.pts) != 2 || s.pts[0].oi != 125 || !s.pts[1].t.Equal(t0.Add(15*time.Minute)) || s.pts[1].oi != 130 {
+		t.Fatalf("after add: %+v", s.pts)
+	}
+	pts := []market.OpenInterestEvent{
+		oiEv(time.Time{}, 999),
+		oiEv(t0.Add(10*time.Minute), 111),
+		oiEv(t0, 100),
+		oiEv(t0.Add(5*time.Minute), 105),
+	}
+	s.seed(pts)
+	s.seed(pts)
+	if len(s.pts) != 4 || s.pts[0].oi != 100 || s.pts[1].oi != 105 || s.pts[2].oi != 125 || s.pts[3].oi != 130 {
+		t.Fatalf("after seed: %+v", s.pts)
+	}
+	for i := 4; i < 1000; i++ {
+		s.add(t0.Add(time.Duration(i)*5*time.Minute), float64(100+i), t0)
+	}
+	if _, ok := s.atWindow(len(s.pts)-1, 48*time.Hour); !ok {
+		t.Fatalf("trim dropped points needed for 48h horizon (len=%d)", len(s.pts))
+	}
+}
+
+func TestWorker_ReloadAddsOIRuleFetchesHistoryOnce(t *testing.T) {
+	h := newHarness(t, parseCfg(t, `{id: k, interval: 5m, when: "close > 1000", channels: [tg]}`))
+	h.w.started = true
+	h.handle(t, oiEv(t0.Add(55*time.Minute), 105))
+
+	var calls int
+	h.w.oiHistory = func(context.Context, string) ([]market.OpenInterestEvent, error) {
+		calls++
+		pts := make([]market.OpenInterestEvent, 0, 12)
+		for i := 0; i < 12; i++ {
+			v := 100.0
+			if i == 11 {
+				v = 99
+			}
+			pts = append(pts, oiEv(t0.Add(time.Duration(i)*5*time.Minute), v))
+		}
+		return pts, nil
+	}
+	h.w.reconfigure(parseCfg(t,
+		`{id: k, interval: 5m, when: "close > 1000", channels: [tg]}`,
+		`{id: oi1h, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(1h) >= 2", channels: [tg]}`,
+	))
+	h.w.fetchOI(context.Background())
+	h.w.applyOIHistory(context.Background(), <-h.w.oiHistCh)
+	if calls != 1 || h.w.oiFetching {
+		t.Fatalf("calls=%d fetching=%v", calls, h.w.oiFetching)
+	}
+	if last, _, ok := h.w.contract.oi.latest(); !ok || last != 105 {
+		t.Fatalf("live point overwritten by warmup: last=%v ok=%v", last, ok)
+	}
+	got := h.handle(t, oiEv(t0.Add(60*time.Minute), 210))
+	if len(got) != 1 || got[0].RuleID != "oi1h" {
+		t.Fatalf("want oi1h fire after reload warmup, got %+v", got)
+	}
+	h.w.oiHistory = func(context.Context, string) ([]market.OpenInterestEvent, error) {
+		calls++
+		return nil, errors.New("rest down")
+	}
+	h.w.reconfigure(parseCfg(t,
+		`{id: oi4h, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(4h) >= 2", channels: [tg]}`,
+	))
+	h.w.fetchOI(context.Background())
+	h.w.applyOIHistory(context.Background(), <-h.w.oiHistCh)
+	h.w.fetchOI(context.Background())
+	if calls != 2 || h.w.oiFetching {
+		t.Fatalf("failing OI fetch retried: calls=%d fetching=%v", calls, h.w.oiFetching)
+	}
+}
+
+func TestWorker_ReloadOIWarmupPreservesExistingOIRuleEdge(t *testing.T) {
+	h := newHarness(t, parseCfg(t,
+		`{id: oi5m, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(5m) >= 2", channels: [tg]}`,
+	))
+	h.w.started = true
+	h.w.oiTriedHorizon = 5 * time.Minute
+	h.w.WarmupOI([]market.OpenInterestEvent{
+		oiEv(t0.Add(50*time.Minute), 100),
+		oiEv(t0.Add(55*time.Minute), 100),
+	})
+
+	h.w.oiHistory = func(context.Context, string) ([]market.OpenInterestEvent, error) {
+		pts := make([]market.OpenInterestEvent, 0, 13)
+		for i := 0; i < 12; i++ {
+			pts = append(pts, oiEv(t0.Add(time.Duration(i)*5*time.Minute), 100))
+		}
+		pts = append(pts, oiEv(t0.Add(60*time.Minute), 210))
+		return pts, nil
+	}
+	h.w.reconfigure(parseCfg(t,
+		`{id: oi5m, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(5m) >= 2", channels: [tg]}`,
+		`{id: oi1h, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(1h) >= 2", channels: [tg]}`,
+	))
+	h.w.fetchOI(context.Background())
+	h.w.applyOIHistory(context.Background(), <-h.w.oiHistCh)
+
+	got := h.handle(t, oiEv(t0.Add(60*time.Minute), 210))
+	if len(got) != 1 || got[0].RuleID != "oi5m" {
+		t.Fatalf("want only oi5m to fire (oi1h primed), got %v", ids(got))
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"trader-bot/internal/health"
 	"trader-bot/internal/market"
 	"trader-bot/internal/notify"
+	"trader-bot/internal/rule"
 	"trader-bot/internal/signal"
 	"trader-bot/internal/storage"
 	"trader-bot/internal/tgadmin"
@@ -49,6 +50,9 @@ const (
 	// maxWarmup1m caps the extra 1m bars fetched to fill the current bucket
 	// of the largest interval (R15).
 	maxWarmup1m = 1500
+	// maxWarmupOI caps historical 5m OI samples fetched per symbol (Binance limit is 500).
+	maxWarmupOI     = 500
+	oiWarmupTimeout = 30 * time.Second
 	// staleAfter is the WS-down / per-symbol silence threshold for alerts.
 	staleAfter = time.Minute
 	// connectDeadline: a critical alert fires if the WS has never connected
@@ -334,6 +338,7 @@ func run(ctx context.Context, cfgPath, httpAddr string, deps Deps) error {
 	gate := signal.NewGate(clk)
 	router := engine.NewRouter(store, gate, signals, clk,
 		warmup(rest, stream, store, clk, warmAlert, persistWarmup, log))
+	router.OIHistory = warmupOI(rest, store, log)
 	batcher := signal.NewBatcher(clk, func() config.NotifyConfig { return store.Current().Notify }, batches,
 		func(s signal.Signal) { // every signal, delivered or suppressed, is persisted
 			select {
@@ -684,6 +689,51 @@ func warmupPlan(ivs []market.Interval) map[market.Interval]int {
 		plan[market.I1m] = n
 	}
 	return plan
+}
+
+func oiWarmupBars(cfg *config.Config, symbol string) int {
+	if cfg == nil {
+		return 0
+	}
+	need := 0
+	for _, r := range cfg.RulesFor(symbol) {
+		for _, o := range rule.Funcs(r.Conditions()...) {
+			switch o.Func {
+			case "oi_ratio":
+				if o.Window > 0 {
+					need = max(need, int((o.Window+5*time.Minute-1)/(5*time.Minute))+2)
+				}
+			case "oi_change_pct":
+				if o.Window > 0 {
+					need = max(need, int((o.Window+5*time.Minute-1)/(5*time.Minute))+2)
+				} else if len(o.Args) == 1 && o.Args[0] >= 1 {
+					n := maxWarmupOI
+					if o.Args[0] < maxWarmupOI {
+						n = int(o.Args[0]) + 2
+					}
+					need = max(need, n)
+				}
+			}
+		}
+	}
+	return min(need, maxWarmupOI)
+}
+
+func warmupOI(rest *binance.REST, store *config.Store, log *slog.Logger) engine.OIHistoryFunc {
+	return func(parent context.Context, symbol string) ([]market.OpenInterestEvent, error) {
+		n := oiWarmupBars(store.Current(), symbol)
+		if n == 0 {
+			return nil, nil
+		}
+		ctx, cancel := context.WithTimeout(parent, oiWarmupTimeout)
+		defer cancel()
+		pts, err := rest.OpenInterestHist(ctx, symbol, n)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("warmup OI done", "symbol", symbol, "points", len(pts))
+		return pts, nil
+	}
 }
 
 // lastKlineStore is implemented by *storage.Store.

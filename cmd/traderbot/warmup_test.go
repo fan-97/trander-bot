@@ -252,3 +252,95 @@ func TestUnstored(t *testing.T) {
 		t.Fatalf("store without lookup: got %d, want all 5", len(got))
 	}
 }
+
+func TestOIWarmupBars(t *testing.T) {
+	parse := func(rules string) *config.Config {
+		t.Helper()
+		c, err := config.Parse([]byte("symbols: [BTCUSDT, ETHUSDT]\nchannels:\n  w: {type: webhook, params: {url: \"http://x\"}}\nrules:\n" + rules))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	cases := []struct {
+		name  string
+		rules string
+		sym   string
+		want  int
+	}{
+		{"no_oi", `  - {id: r, interval: 5m, when: "close > 1", channels: [w]}`, "BTCUSDT", 0},
+		{"plain_oi", `  - {id: r, interval: 5m, when: "oi > 1", channels: [w]}`, "BTCUSDT", 0},
+		{"disabled_oi", `  - {id: r, enabled: false, interval: 5m, when: "oi_ratio(1h) >= 2", channels: [w]}`, "BTCUSDT", 0},
+		{"other_symbol", `  - {id: r, symbols: [ETHUSDT], interval: 5m, when: "oi_ratio(1h) >= 2", channels: [w]}`, "BTCUSDT", 0},
+		{"ratio_5m", `  - {id: r, interval: 5m, when: "oi_ratio(5m) >= 2", channels: [w]}`, "BTCUSDT", 3},
+		{"ratio_15m", `  - {id: r, interval: 5m, when: "oi_ratio(15m) >= 2", channels: [w]}`, "BTCUSDT", 5},
+		{"ratio_1h", `  - {id: r, interval: 5m, when: "oi_ratio(1h) >= 2", channels: [w]}`, "BTCUSDT", 14},
+		{"ratio_4h", `  - {id: r, interval: 5m, when: "oi_ratio(4h) >= 2", channels: [w]}`, "BTCUSDT", 50},
+		{"ratio_1d", `  - {id: r, interval: 5m, when: "oi_ratio(1d) >= 2", channels: [w]}`, "BTCUSDT", 290},
+		{"ratio_2d_capped", `  - {id: r, interval: 5m, when: "oi_ratio(2d) >= 2", channels: [w]}`, "BTCUSDT", maxWarmupOI},
+		{"pct_count", `  - {id: r, interval: 5m, when: "oi_change_pct(4) > 10", channels: [w]}`, "BTCUSDT", 6},
+		{"pct_window", `  - {id: r, interval: 5m, when: "oi_change_pct(15m) > 50", channels: [w]}`, "BTCUSDT", 5},
+		{"max_of_rules", "  - {id: a, interval: 5m, when: \"oi_ratio(15m) >= 2\", channels: [w]}\n  - {id: b, interval: 5m, when: \"oi_ratio(1h) >= 2\", channels: [w]}", "BTCUSDT", 14},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oiWarmupBars(parse(tc.rules), tc.sym); got != tc.want {
+				t.Fatalf("oiWarmupBars = %d, want %d", got, tc.want)
+			}
+		})
+	}
+	if got := oiWarmupBars(nil, "BTCUSDT"); got != 0 {
+		t.Fatalf("nil cfg: got %d, want 0", got)
+	}
+}
+
+func TestWarmupOI(t *testing.T) {
+	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var calls int
+	var gotPath, gotLimit, gotPeriod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		gotPath = r.URL.Path
+		gotLimit = r.URL.Query().Get("limit")
+		gotPeriod = r.URL.Query().Get("period")
+		mu.Unlock()
+		fmt.Fprintf(w, `[{"symbol":"BTCUSDT","sumOpenInterest":"100","timestamp":%d}]`, now.UnixMilli())
+	}))
+	t.Cleanup(srv.Close)
+	rest := binance.NewREST(srv.URL, 0)
+	rest.Clock = clock.NewFake(now)
+
+	cfgNoOI, err := config.Parse([]byte("symbols: [BTCUSDT]\nchannels:\n  w: {type: webhook, params: {url: \"http://x\"}}\nrules:\n  - {id: r, interval: 5m, when: \"close > 1\", channels: [w]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := warmupOI(rest, config.NewStore(cfgNoOI), slog.New(slog.DiscardHandler))
+	pts, err := fn(context.Background(), "BTCUSDT")
+	if err != nil || len(pts) != 0 {
+		t.Fatalf("no-OI warmup: pts=%v err=%v", pts, err)
+	}
+	mu.Lock()
+	c0 := calls
+	mu.Unlock()
+	if c0 != 0 {
+		t.Fatalf("expected 0 REST calls without OI rules, got %d", c0)
+	}
+
+	cfgOI, err := config.Parse([]byte("symbols: [BTCUSDT]\nchannels:\n  w: {type: webhook, params: {url: \"http://x\"}}\nrules:\n  - {id: r, interval: 5m, trigger: realtime, when: \"oi_ratio(1h) >= 2\", channels: [w]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn2 := warmupOI(rest, config.NewStore(cfgOI), slog.New(slog.DiscardHandler))
+	pts, err = fn2(context.Background(), "BTCUSDT")
+	if err != nil || len(pts) != 1 || pts[0].OI != 100 {
+		t.Fatalf("OI warmup: pts=%+v err=%v", pts, err)
+	}
+	mu.Lock()
+	c1, path, period, limit := calls, gotPath, gotPeriod, gotLimit
+	mu.Unlock()
+	if c1 != 1 || path != "/futures/data/openInterestHist" || period != "5m" || limit != "14" {
+		t.Fatalf("calls=%d path=%q period=%q limit=%q", c1, path, period, limit)
+	}
+}

@@ -82,6 +82,17 @@ rules:
     cooldown: 4h
     targets: {side: long, atr: 14, stop: 1.5, take: [2, 3]}
     channels: [telegram]
+  # Open interest doubles (2x) over 5m, 15m or 1h (5m sampling, warmed from openInterestHist).
+  - id: oi_surge_2x
+    interval: 5m
+    trigger: realtime
+    when:
+      any:
+        - oi_ratio(5m) >= 2
+        - oi_ratio(15m) >= 2
+        - oi_ratio(1h) >= 2
+    cooldown: 1h
+    channels: [telegram]
 
 channels:
   telegram:

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -111,6 +112,7 @@ const (
 	tEOF tokKind = iota
 	tIdent
 	tNum
+	tDur
 	tLParen
 	tRParen
 	tComma
@@ -122,6 +124,7 @@ type token struct {
 	kind tokKind
 	text string
 	num  float64
+	dur  time.Duration
 	pos  int // 0-based byte offset
 }
 
@@ -185,7 +188,8 @@ func (p *parser) next() error {
 		}
 		p.tok = token{kind: tIdent, text: s[start:p.i], pos: start}
 	case isDigit(c) || c == '.' || c == '-':
-		if c == '-' {
+		hasSign := c == '-'
+		if hasSign {
 			p.i++
 		}
 		digits := 0
@@ -193,7 +197,9 @@ func (p *parser) next() error {
 			p.i++
 			digits++
 		}
+		hasDot := false
 		if p.i < len(s) && s[p.i] == '.' {
+			hasDot = true
 			p.i++
 			for p.i < len(s) && isDigit(s[p.i]) {
 				p.i++
@@ -203,6 +209,7 @@ func (p *parser) next() error {
 		if digits == 0 {
 			return p.errf(start, "invalid number")
 		}
+		hasExp := false
 		if p.i < len(s) && (s[p.i] == 'e' || s[p.i] == 'E') {
 			j := p.i + 1
 			if j < len(s) && (s[j] == '+' || s[j] == '-') {
@@ -213,6 +220,27 @@ func (p *parser) next() error {
 					j++
 				}
 				p.i = j
+				hasExp = true
+			}
+		}
+		if !hasSign && !hasDot && !hasExp && p.i < len(s) {
+			var unit time.Duration
+			switch s[p.i] {
+			case 'm':
+				unit = time.Minute
+			case 'h':
+				unit = time.Hour
+			case 'd':
+				unit = 24 * time.Hour
+			}
+			if unit > 0 && (p.i+1 >= len(s) || (!isIdentStart(s[p.i+1]) && !isDigit(s[p.i+1]))) {
+				n, err := strconv.ParseInt(s[start:p.i], 10, 64)
+				p.i++
+				if err != nil || n > math.MaxInt64/int64(unit) {
+					return p.errf(start, "invalid duration %q", s[start:p.i])
+				}
+				p.tok = token{kind: tDur, text: s[start:p.i], dur: time.Duration(n) * unit, pos: start}
+				return nil
 			}
 		}
 		v, err := strconv.ParseFloat(s[start:p.i], 64)
@@ -325,32 +353,44 @@ func (p *parser) operand() (Operand, error) {
 			return Operand{}, err
 		}
 		var args []float64
+		var window time.Duration
+		var hasWindow bool
 		if p.tok.kind == tLParen {
 			if err := p.next(); err != nil {
 				return Operand{}, err
 			}
-			for p.tok.kind != tRParen {
-				if len(args) > 0 {
-					if err := p.expect(tComma, `"," or ")"`); err != nil {
-						return Operand{}, err
-					}
-				}
-				if p.tok.kind != tNum {
-					return Operand{}, p.errf(p.tok.pos, "expected numeric argument, got %s", p.describe())
-				}
-				args = append(args, p.tok.num)
+			if p.tok.kind == tDur {
+				window, hasWindow = p.tok.dur, true
 				if err := p.next(); err != nil {
 					return Operand{}, err
+				}
+				if p.tok.kind != tRParen {
+					return Operand{}, p.errf(p.tok.pos, `expected ")", got %s`, p.describe())
+				}
+			} else {
+				for p.tok.kind != tRParen {
+					if len(args) > 0 {
+						if err := p.expect(tComma, `"," or ")"`); err != nil {
+							return Operand{}, err
+						}
+					}
+					if p.tok.kind != tNum {
+						return Operand{}, p.errf(p.tok.pos, "expected numeric argument, got %s", p.describe())
+					}
+					args = append(args, p.tok.num)
+					if err := p.next(); err != nil {
+						return Operand{}, err
+					}
 				}
 			}
 			if err := p.next(); err != nil {
 				return Operand{}, err
 			}
 		}
-		if err := validateFunc(name, args); err != nil {
+		if err := validateFunc(name, args, window, hasWindow); err != nil {
 			return Operand{}, p.errf(pos, "%v", err)
 		}
-		o := Operand{Func: name, Args: args}
+		o := Operand{Func: name, Args: args, Window: window}
 		if p.tok.kind == tAt {
 			iv, at := market.Interval(p.tok.text), p.tok.pos
 			switch {
@@ -370,19 +410,57 @@ func (p *parser) operand() (Operand, error) {
 	}
 }
 
-func validateFunc(name string, args []float64) error {
-	want, ok := contractArity[name]
+func validateFunc(name string, args []float64, window time.Duration, hasWindow bool) error {
+	kind, ok := contractSpec[name]
 	if !ok {
+		if hasWindow {
+			return fmt.Errorf("%s does not accept a duration window", name)
+		}
 		_, err := indicator.New(name, args)
 		return err
 	}
-	if len(args) != want {
-		return fmt.Errorf("%s takes %d argument(s), got %d", name, want, len(args))
-	}
-	for _, a := range args {
-		if a < 1 || a != math.Trunc(a) {
-			return fmt.Errorf("%s argument must be a positive integer, got %s", name, fmtNum(a))
+	checkPosInt := func() error {
+		if len(args) != 1 {
+			return fmt.Errorf("%s takes 1 argument(s), got %d", name, len(args))
 		}
+		if args[0] < 1 || args[0] != math.Trunc(args[0]) {
+			return fmt.Errorf("%s argument must be a positive integer, got %s", name, fmtNum(args[0]))
+		}
+		return nil
 	}
-	return nil
+	checkWindow := func() error {
+		if window < minOIWindow || window > maxOIWindow {
+			return fmt.Errorf("%s window must be between 5m and 30d, got %s", name, formatWindow(window))
+		}
+		return nil
+	}
+	switch kind {
+	case argNone:
+		if hasWindow {
+			return fmt.Errorf("%s takes 0 argument(s), got duration %s", name, formatWindow(window))
+		}
+		if len(args) != 0 {
+			return fmt.Errorf("%s takes 0 argument(s), got %d", name, len(args))
+		}
+		return nil
+	case argCount:
+		if hasWindow {
+			return fmt.Errorf("%s requires a positive integer argument, not duration %s", name, formatWindow(window))
+		}
+		return checkPosInt()
+	case argWindow:
+		if !hasWindow || len(args) != 0 {
+			return fmt.Errorf("%s requires a duration window (5m..30d)", name)
+		}
+		return checkWindow()
+	case argCountOrWindow:
+		if hasWindow {
+			if len(args) != 0 {
+				return fmt.Errorf("%s takes either a positive integer or a duration window", name)
+			}
+			return checkWindow()
+		}
+		return checkPosInt()
+	}
+	return fmt.Errorf("unknown contract function %q", name)
 }
