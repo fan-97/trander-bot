@@ -17,7 +17,7 @@ func TestLoad_Example(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Rules) != 5 {
+	if len(c.Rules) != 6 {
 		t.Fatalf("rules=%d", len(c.Rules))
 	}
 	if c.Rules[0].Cooldown != 30*time.Minute {
@@ -434,5 +434,40 @@ rules: [{id: off, enabled: false, interval: 1h, when: "foo(1) > 1", channels: [t
 `))
 	if err == nil {
 		t.Error("invalid disabled rule accepted")
+	}
+}
+
+func TestValidate_OIRatio(t *testing.T) {
+	head := "symbols: [BTCUSDT]\nchannels: {tg: {type: telegram}}\n"
+	c, err := Parse([]byte(head + `rules:
+  - id: oi_rt
+    interval: 5m
+    trigger: realtime
+    when:
+      any:
+        - oi_ratio(5m) >= 2
+        - oi_ratio(15m) >= 2
+        - oi_ratio(1h) >= 2
+        - oi_ratio(4h) >= 2
+        - oi_ratio(1d) >= 2
+        - oi_change_pct(15m) >= 100
+    channels: [tg]
+  - id: oi_close
+    interval: 5m
+    trigger: on_close
+    when: "oi_ratio(1h) >= 2"
+    channels: [tg]
+`))
+	if err != nil {
+		t.Fatalf("oi_ratio config rejected: %v", err)
+	}
+	if len(c.Intervals) != 1 || c.Intervals[0] != market.I5m {
+		t.Fatalf("OI windows leaked into derived kline intervals: %v", c.Intervals)
+	}
+	if _, err := Parse([]byte(head + `intervals: [5m]
+rules:
+  - {id: oi_rt, interval: 5m, trigger: realtime, when: "oi_ratio(1h) >= 2", channels: [tg]}
+`)); err != nil {
+		t.Fatalf("explicit intervals rejected oi_ratio(1h): %v", err)
 	}
 }

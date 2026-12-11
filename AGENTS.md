@@ -84,9 +84,9 @@ binance.PollContract (5m 轮询 OI, global/top L/S ratio)
 | `cmd/traderbot` | 进程编排与依赖注入（`main.go`）、`auto_symbols` 调度与 `-rank`（`auto.go`）、Telegram 管理后端（`admin.go`）、`/status` 接口（`status.go`）、离线 E2E/热加载/预热测试 |
 | `internal/clock` | `Clock` 接口（`Real`、`Fake`），统一封装时间获取与定时器 |
 | `internal/market` | 行情领域类型（`Interval`、`Kline`、5 种 `Event`）及 1m→高周期 `Aggregator` |
-| `internal/exchange/binance` | 权重令牌桶 `REST` 客户端（默认 1200/min、429/418 全局暂停、`X-MBX-USED-WEIGHT-1M` 同步）与分片组合流 `Stream`（23h 主动轮换、REST 缺口补数与 `Seed`） |
+| `internal/exchange/binance` | 权重令牌桶 `REST` 客户端（默认 1200/min、429/418 全局暂停、`X-MBX-USED-WEIGHT-1M` 同步，含 `OpenInterestHist` 5m 历史拉取）与分片组合流 `Stream`（23h 主动轮换、REST 缺口补数与 `Seed`） |
 | `internal/indicator` | 增量技术指标（遵循 TradingView/Wilder 初始化约定，SMA 作 EMA 种子），`Update` 忽略未收盘 K 线，注册表在 `indicator.go` |
-| `internal/rule` | YAML 条件树解析（`all`/`any`/`not`、比较符、`cross_up`/`cross_down`、`@周期`）、Kleene 三值求值 `Eval`、`Describe`、`Format` |
+| `internal/rule` | YAML 条件树解析（`all`/`any`/`not`、比较符、`cross_up`/`cross_down`、`@周期`、合约时长窗口 `5m`..`30d`）、Kleene 三值求值 `Eval`、`Describe`、`Format` |
 | `internal/config` | 严格 YAML 加载（`KnownFields(true)`）、`${VAR}` 展开、唯一配置校验入口 `Validate`、`Store` 快照与订阅、`Watch`（目录级 fsnotify + 300ms 防抖）、保注释行级改写 `EditSymbols` |
 | `internal/engine` | `Router`（按币种管理 `Worker` 生命周期，预热在 worker goroutine 内执行）与 `Worker`（独占聚合器/指标/最近 500 根历史/合约数据/两阶段 `seqState`/ATR `targets`/重载冷周期处理） |
 | `internal/signal` | `Gate`（线程安全边沿与冷却状态机、`Prime`、`ResetEdge`、`ForgetRuleSymbol`）与 `Batcher`（合并窗口、折叠、限速、免打扰、全量记录） |
@@ -119,8 +119,8 @@ binance.PollContract (5m 轮询 OI, global/top L/S ratio)
   1. 在 `internal/indicator` 实现并在 `internal/indicator/indicator.go` 的 `registry` 注册。
   2. 若支持 `trigger: realtime` 未收盘估值（R3），还须同时加入 `internal/config/validate.go` 的 `realtimeFuncs` 并在 `internal/engine/metrics_ctx.go` 的 `values.provisional` 实现。
 - **新增合约数据函数必须同步检查**：
-  1. 在 `internal/rule/ast.go` 的 `contractArity` 注册参数个数。
-  2. 在 `internal/engine/metrics_ctx.go` 的 `contractSource`、`contract.apply`、`contract.get` 中接入数据源与求值。
+  1. 在 `internal/rule/ast.go` 的 `contractSpec` 注册参数类型（`argNone` / `argCount` / `argWindow` / `argCountOrWindow`）；OI 时间窗口函数（如 `oi_ratio`、`oi_change_pct(窗口)`）使用 `Operand.Window` 而非 `Operand.Interval`，绝不污染 K 线 `Intervals`。
+  2. 在 `internal/engine/metrics_ctx.go` 的 `contractSource`、`contract.apply`、`contract.get` 中接入数据源与求值；若需历史 OI 预热，同步更新 `Worker.setConfig` 与 `cmd/traderbot/main.go` 的 `oiWarmupBars`（经 `binance.REST.OpenInterestHist` 预热）。
 
 ### 4. 配置加载、校验与热加载边界
 - `config.Parse` 开启 `KnownFields(true)`，拼错键名直接拒绝；所有配置合法性检查统一放在 `config.Validate`（或 `rawConfig.build`）。
