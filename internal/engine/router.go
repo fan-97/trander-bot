@@ -19,6 +19,9 @@ const workerBuffer = 1024
 // HistoryFunc returns warmup bars for a newly started symbol.
 type HistoryFunc func(ctx context.Context, symbol string) (map[market.Interval][]market.Kline, error)
 
+// OIHistoryFunc returns warmup open interest samples for a symbol.
+type OIHistoryFunc func(ctx context.Context, symbol string) ([]market.OpenInterestEvent, error)
+
 // Router runs one Worker per watched symbol, routes events to them by symbol
 // and fans config snapshots out. Its receive loop never does slow work, so
 // the upstream stream is drained promptly; it blocks (never drops) only when
@@ -31,6 +34,8 @@ type Router struct {
 	clk     clock.Clock
 	history HistoryFunc
 
+	// OIHistory, if set, returns historical 5m OI samples for warmup on start and reload.
+	OIHistory OIHistoryFunc
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 
@@ -152,12 +157,27 @@ func (r *Router) start(ctx context.Context, symbol string, cfg *config.Config) {
 	}
 	w := NewWorker(symbol, cfg, r.gate, r.out, r.clk)
 	w.log = r.log().With("symbol", symbol)
-	w.history = r.history // warms intervals gained on a later reload
+	w.history = r.history
+	w.oiHistory = r.OIHistory
 	go func() {
 		defer close(h.done)
 		// Warmup runs here, not in Run's loop: events buffer in h.in meanwhile.
-		if r.history != nil {
-			hist, err := r.history(wctx, symbol)
+		if w.oiHistory != nil {
+			if target := w.oiTargetHorizon(); target > 0 {
+				w.oiTriedHorizon = target
+				pts, err := w.oiHistory(wctx, symbol)
+				switch {
+				case wctx.Err() != nil:
+					return
+				case err != nil:
+					w.log.Warn("engine: warmup OI history failed; continuing", "err", err)
+				default:
+					w.WarmupOI(pts)
+				}
+			}
+		}
+		if w.history != nil {
+			hist, err := w.history(wctx, symbol)
 			switch {
 			case wctx.Err() != nil:
 				return

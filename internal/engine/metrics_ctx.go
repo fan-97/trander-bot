@@ -2,6 +2,8 @@ package engine
 
 import (
 	"math"
+	"slices"
+	"sort"
 	"time"
 
 	"trader-bot/internal/indicator"
@@ -25,15 +27,18 @@ var contractSource = map[string]source{
 	"mark_price":           srcMark,
 	"oi":                   srcOI,
 	"oi_change_pct":        srcOI,
+	"oi_ratio":             srcOI,
 	"long_short_ratio":     srcGlobalLS,
 	"top_long_short_ratio": srcTopLS,
 	"liq_volume":           srcLiq,
 }
 
 const (
-	minOIKeep     = 256       // OI samples kept at least
-	minLiqHorizon = time.Hour // liquidations kept at least this long
-	minuteNS      = float64(time.Minute)
+	minOIKeep      = 256 // OI samples kept at least
+	oiWindowExtra  = time.Hour
+	oiWindowMaxTol = 3 * time.Minute
+	minLiqHorizon  = time.Hour // liquidations kept at least this long
+	minuteNS       = float64(time.Minute)
 )
 
 // sample holds the latest two values of a scalar contract series.
@@ -54,6 +59,186 @@ func (s sample) get() (cur, prev float64, ok bool) {
 	return s.cur, s.prev, true
 }
 
+type oiPoint struct {
+	t  time.Time
+	oi float64
+}
+
+type oiSeries struct {
+	pts     []oiPoint
+	keep    int
+	horizon time.Duration
+}
+
+func (s *oiSeries) setLimits(keep int, horizon time.Duration) {
+	s.keep = keep
+	s.horizon = horizon
+}
+
+func (s *oiSeries) add(t time.Time, oi float64, fallback time.Time) {
+	if t.IsZero() {
+		t = fallback
+	}
+	if n := len(s.pts); n > 0 {
+		last := s.pts[n-1]
+		if t.Before(last.t) {
+			return
+		}
+		if t.Equal(last.t) {
+			s.pts[n-1].oi = oi
+			return
+		}
+	}
+	s.pts = append(s.pts, oiPoint{t: t, oi: oi})
+	s.trim()
+}
+
+func (s *oiSeries) seed(warmup []market.OpenInterestEvent) {
+	if len(warmup) == 0 {
+		return
+	}
+	warm := make([]oiPoint, 0, len(warmup))
+	for _, e := range warmup {
+		if !e.Time.IsZero() {
+			warm = append(warm, oiPoint{t: e.Time, oi: e.OI})
+		}
+	}
+	if len(warm) == 0 {
+		return
+	}
+	slices.SortStableFunc(warm, func(a, b oiPoint) int { return a.t.Compare(b.t) })
+	merged := make([]oiPoint, 0, len(warm)+len(s.pts))
+	appendUnique := func(p oiPoint) {
+		if n := len(merged); n > 0 && merged[n-1].t.Equal(p.t) {
+			merged[n-1].oi = p.oi
+			return
+		}
+		merged = append(merged, p)
+	}
+	i, j := 0, 0
+	for i < len(warm) && j < len(s.pts) {
+		switch warm[i].t.Compare(s.pts[j].t) {
+		case -1:
+			appendUnique(warm[i])
+			i++
+		case 1:
+			appendUnique(s.pts[j])
+			j++
+		default:
+			appendUnique(s.pts[j])
+			i++
+			j++
+		}
+	}
+	for ; i < len(warm); i++ {
+		appendUnique(warm[i])
+	}
+	for ; j < len(s.pts); j++ {
+		appendUnique(s.pts[j])
+	}
+	s.pts = merged
+	s.trim()
+}
+
+func (s *oiSeries) trim() {
+	keep := max(s.keep, minOIKeep)
+	n := len(s.pts)
+	if n <= keep {
+		return
+	}
+	cut := n - keep
+	if s.horizon > 0 {
+		cutoff := s.pts[n-1].t.Add(-(s.horizon + oiWindowExtra))
+		byTime := sort.Search(n, func(i int) bool { return !s.pts[i].t.Before(cutoff) })
+		cut = min(cut, byTime)
+	}
+	if cut > keep {
+		s.pts = append(s.pts[:0], s.pts[cut:]...)
+	}
+}
+
+func (s *oiSeries) latest() (cur, prev float64, ok bool) {
+	n := len(s.pts)
+	if n == 0 {
+		return 0, 0, false
+	}
+	if n < 2 {
+		return s.pts[n-1].oi, math.NaN(), true
+	}
+	return s.pts[n-1].oi, s.pts[n-2].oi, true
+}
+
+func (s *oiSeries) atWindow(idx int, d time.Duration) (float64, bool) {
+	if idx < 1 || idx >= len(s.pts) || d <= 0 {
+		return 0, false
+	}
+	target := s.pts[idx].t.Add(-d)
+	tol := min(d/2, oiWindowMaxTol)
+	i := sort.Search(idx, func(j int) bool { return !s.pts[j].t.Before(target) })
+	best := -1
+	var bestDist time.Duration
+	for _, cand := range []int{i - 1, i} {
+		if cand < 0 || cand >= idx {
+			continue
+		}
+		var dist time.Duration
+		if s.pts[cand].t.Before(target) {
+			dist = target.Sub(s.pts[cand].t)
+		} else {
+			dist = s.pts[cand].t.Sub(target)
+		}
+		if best < 0 || dist < bestDist {
+			best, bestDist = cand, dist
+		}
+	}
+	if best < 0 || bestDist > tol {
+		return 0, false
+	}
+	return s.pts[best].oi, true
+}
+
+func (s *oiSeries) evalWindow(d time.Duration, fn func(cur, base float64) (float64, bool)) (cur, prev float64, ok bool) {
+	n := len(s.pts)
+	if n < 2 {
+		return 0, 0, false
+	}
+	base, ok := s.atWindow(n-1, d)
+	if !ok {
+		return 0, 0, false
+	}
+	cur, ok = fn(s.pts[n-1].oi, base)
+	if !ok {
+		return 0, 0, false
+	}
+	prev = math.NaN()
+	if n >= 3 {
+		if pbase, pok := s.atWindow(n-2, d); pok {
+			if p, pok := fn(s.pts[n-2].oi, pbase); pok {
+				prev = p
+			}
+		}
+	}
+	return cur, prev, true
+}
+
+func (s *oiSeries) evalLag(k int, fn func(cur, base float64) (float64, bool)) (cur, prev float64, ok bool) {
+	n := len(s.pts)
+	if k < 1 || n < k+1 {
+		return 0, 0, false
+	}
+	cur, ok = fn(s.pts[n-1].oi, s.pts[n-1-k].oi)
+	if !ok {
+		return 0, 0, false
+	}
+	prev = math.NaN()
+	if n >= k+2 {
+		if p, pok := fn(s.pts[n-2].oi, s.pts[n-2-k].oi); pok {
+			prev = p
+		}
+	}
+	return cur, prev, true
+}
+
 type liq struct {
 	t        time.Time
 	notional float64
@@ -63,8 +248,7 @@ type liq struct {
 type contract struct {
 	funding, mark, globalLS, topLS sample
 
-	oi     []float64 // OI samples, oldest first
-	oiKeep int
+	oi oiSeries
 
 	liqs       []liq // in arrival order
 	liqHorizon time.Duration
@@ -78,8 +262,7 @@ func (c *contract) apply(ev market.Event, now time.Time) source {
 		c.mark.set(e.MarkPrice)
 		return srcMark
 	case market.OpenInterestEvent:
-		c.oi = append(c.oi, e.OI)
-		c.trimOI()
+		c.oi.add(e.Time, e.OI, now)
 		return srcOI
 	case market.LongShortEvent:
 		switch e.Kind {
@@ -98,13 +281,6 @@ func (c *contract) apply(ev market.Event, now time.Time) source {
 	return 0
 }
 
-func (c *contract) trimOI() {
-	keep := max(c.oiKeep, minOIKeep)
-	if len(c.oi) > 2*keep {
-		c.oi = append(c.oi[:0], c.oi[len(c.oi)-keep:]...)
-	}
-}
-
 func (c *contract) pruneLiqs(now time.Time) {
 	cutoff := now.Add(-max(c.liqHorizon, minLiqHorizon))
 	i := 0
@@ -117,8 +293,8 @@ func (c *contract) pruneLiqs(now time.Time) {
 }
 
 // size adjusts retention to the windows the current rules need.
-func (c *contract) size(oiNeed int, liqNeed time.Duration) {
-	c.oiKeep = oiNeed
+func (c *contract) size(oiNeed int, oiHorizon, liqNeed time.Duration) {
+	c.oi.setLimits(oiNeed, oiHorizon)
 	c.liqHorizon = liqNeed
 }
 
@@ -136,6 +312,13 @@ func pctChange(now, base float64) (float64, bool) {
 	return (now/base - 1) * 100, true
 }
 
+func ratio(now, base float64) (float64, bool) {
+	if base <= 0 {
+		return 0, false
+	}
+	return now / base, true
+}
+
 // get resolves a contract operand. started reports whether the worker's live
 // stream is running (liq_volume is 0, not unavailable, from then on).
 func (c *contract) get(o rule.Operand, now time.Time, started bool) (cur, prev float64, ok bool) {
@@ -149,31 +332,18 @@ func (c *contract) get(o rule.Operand, now time.Time, started bool) (cur, prev f
 	case "top_long_short_ratio":
 		return c.topLS.get()
 	case "oi":
-		n := len(c.oi)
-		if n == 0 {
-			return 0, 0, false
-		}
-		if n < 2 {
-			return c.oi[n-1], math.NaN(), true
-		}
-		return c.oi[n-1], c.oi[n-2], true
+		return c.oi.latest()
+	case "oi_ratio":
+		return c.oi.evalWindow(o.Window, ratio)
 	case "oi_change_pct":
+		if o.Window > 0 {
+			return c.oi.evalWindow(o.Window, pctChange)
+		}
 		k, valid := posInt(o.Args)
-		n := len(c.oi)
-		if !valid || n < k+1 {
+		if !valid {
 			return 0, 0, false
 		}
-		cur, ok = pctChange(c.oi[n-1], c.oi[n-1-k])
-		if !ok {
-			return 0, 0, false
-		}
-		prev = math.NaN()
-		if n >= k+2 {
-			if p, pok := pctChange(c.oi[n-2], c.oi[n-2-k]); pok {
-				prev = p
-			}
-		}
-		return cur, prev, true
+		return c.oi.evalLag(k, pctChange)
 	case "liq_volume":
 		if !started || len(o.Args) != 1 || !(o.Args[0] > 0) || math.IsInf(o.Args[0], 0) {
 			return 0, 0, false

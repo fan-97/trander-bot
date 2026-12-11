@@ -220,3 +220,168 @@ func TestRouter_HistoryErrorStartsCold(t *testing.T) {
 	h.in <- k1("BTCUSDT", 0, 105, 1, true)
 	h.expect(t, "BTCUSDT")
 }
+
+func TestRouter_OIWarmupOnBootAndHotReload(t *testing.T) {
+	t.Run("boot_order_and_fire", func(t *testing.T) {
+		clk := clock.NewFake(t0.Add(24 * time.Hour))
+		cfg := parseSyms(t, "[BTCUSDT]", `{id: oi15, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(15m) >= 2", channels: [tg]}`)
+		store := config.NewStore(cfg)
+		out := make(chan signal.Signal, 16)
+		in := make(chan market.Event)
+
+		var mu sync.Mutex
+		var order []string
+		r := NewRouter(store, signal.NewGate(clk), out, clk, func(ctx context.Context, s string) (map[market.Interval][]market.Kline, error) {
+			mu.Lock()
+			order = append(order, "kline:"+s)
+			mu.Unlock()
+			return nil, nil
+		})
+		r.OIHistory = func(ctx context.Context, s string) ([]market.OpenInterestEvent, error) {
+			mu.Lock()
+			order = append(order, "oi:"+s)
+			mu.Unlock()
+			return []market.OpenInterestEvent{
+				{Symbol: s, Time: t0, OI: 100},
+				{Symbol: s, Time: t0.Add(5 * time.Minute), OI: 100},
+				{Symbol: s, Time: t0.Add(10 * time.Minute), OI: 100},
+				{Symbol: s, Time: t0.Add(15 * time.Minute), OI: 100},
+			}, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx, in) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		in <- market.OpenInterestEvent{Symbol: "BTCUSDT", Time: t0.Add(20 * time.Minute), OI: 210}
+		select {
+		case s := <-out:
+			if s.RuleID != "oi15" || s.Symbol != "BTCUSDT" {
+				t.Fatalf("unexpected signal: %+v", s)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for oi15 signal")
+		}
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		mu.Unlock()
+		if !slices.Equal(gotOrder, []string{"oi:BTCUSDT", "kline:BTCUSDT"}) {
+			t.Fatalf("warmup order = %v, want [oi:BTCUSDT kline:BTCUSDT]", gotOrder)
+		}
+	})
+
+	t.Run("hot_reload_fetches_once", func(t *testing.T) {
+		clk := clock.NewFake(t0.Add(24 * time.Hour))
+		store := config.NewStore(parseSyms(t, "[BTCUSDT]", upRule))
+		out := make(chan signal.Signal, 16)
+		in := make(chan market.Event)
+
+		const warmupPoints = 24
+		const baseOI = 100.0
+		const spikeOI = 220.0
+
+		var mu sync.Mutex
+		oiCalls := 0
+		fetched := make(chan struct{}, 4)
+		r := NewRouter(store, signal.NewGate(clk), out, clk, nil)
+		r.OIHistory = func(ctx context.Context, s string) ([]market.OpenInterestEvent, error) {
+			mu.Lock()
+			oiCalls++
+			mu.Unlock()
+			defer func() { fetched <- struct{}{} }()
+			pts := make([]market.OpenInterestEvent, 0, warmupPoints)
+			for i := 0; i < warmupPoints; i++ {
+				pts = append(pts, market.OpenInterestEvent{Symbol: s, Time: t0.Add(time.Duration(i) * 5 * time.Minute), OI: baseOI})
+			}
+			return pts, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx, in) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		in <- k1("BTCUSDT", 0, 90, 1, true)
+		in <- market.OpenInterestEvent{Symbol: "BTCUSDT", Time: t0.Add((warmupPoints - 1) * 5 * time.Minute), OI: baseOI}
+		mu.Lock()
+		before := oiCalls
+		mu.Unlock()
+		if before != 0 {
+			t.Fatalf("OIHistory called %d times with no OI rules", before)
+		}
+
+		store.Set(parseSyms(t, "[BTCUSDT]",
+			upRule,
+			`{id: oi1h, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(1h) >= 2", channels: [tg]}`,
+		))
+		select {
+		case <-fetched:
+		case <-time.After(5 * time.Second):
+			t.Fatal("hot reload did not trigger OIHistory")
+		}
+		deadline := time.After(5 * time.Second)
+		for step := 0; step < 12; step++ {
+			at := t0.Add(time.Duration(warmupPoints+step) * 5 * time.Minute)
+			val := spikeOI
+			if step%2 == 0 {
+				val = baseOI
+			}
+			in <- market.OpenInterestEvent{Symbol: "BTCUSDT", Time: at, OI: val}
+			select {
+			case s := <-out:
+				if s.RuleID != "oi1h" {
+					t.Fatalf("unexpected signal: %+v", s)
+				}
+				mu.Lock()
+				after := oiCalls
+				mu.Unlock()
+				if after != 1 {
+					t.Fatalf("OIHistory called %d times, want 1", after)
+				}
+				return
+			case <-time.After(10 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("reloaded oi1h rule never fired")
+			}
+		}
+		t.Fatal("reloaded oi1h rule never fired")
+	})
+
+	t.Run("oi_error_does_not_abort_kline_warmup", func(t *testing.T) {
+		clk := clock.NewFake(t0.Add(24 * time.Hour))
+		cfg := parseSyms(t, "[BTCUSDT]",
+			upRule,
+			`{id: oi15, interval: 5m, trigger: realtime, cooldown: 0s, when: "oi_ratio(15m) >= 2", channels: [tg]}`,
+		)
+		store := config.NewStore(cfg)
+		out := make(chan signal.Signal, 16)
+		in := make(chan market.Event)
+
+		klineCalled := make(chan struct{}, 1)
+		r := NewRouter(store, signal.NewGate(clk), out, clk, func(ctx context.Context, s string) (map[market.Interval][]market.Kline, error) {
+			klineCalled <- struct{}{}
+			return nil, nil
+		})
+		r.OIHistory = func(ctx context.Context, s string) ([]market.OpenInterestEvent, error) {
+			return nil, errors.New("oi rest down")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- r.Run(ctx, in) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		select {
+		case <-klineCalled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("kline warmup did not run after OIHistory error")
+		}
+		in <- k1("BTCUSDT", 0, 105, 1, true)
+		select {
+		case s := <-out:
+			if s.RuleID != "up" {
+				t.Fatalf("unexpected signal: %+v", s)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("kline rule did not fire after OIHistory error")
+		}
+	})
+}
