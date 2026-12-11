@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,8 +32,12 @@ const (
 // DefaultWeightPerMin leaves headroom below Binance's 2400/min IP limit.
 const DefaultWeightPerMin = 1200
 
-// maxKlinesPerRequest is Binance's cap on the klines limit parameter.
-const maxKlinesPerRequest = 1500
+const (
+	// maxKlinesPerRequest is Binance's cap on the klines limit parameter.
+	maxKlinesPerRequest = 1500
+	// maxOIHistPerRequest is Binance's cap on the openInterestHist limit parameter.
+	maxOIHistPerRequest = 500
+)
 
 // REST is a Binance USDT-M futures REST client. Every request goes through a
 // weight-based token bucket driven by Clock.
@@ -455,6 +460,39 @@ func (r *REST) OpenInterest(ctx context.Context, symbol string) (market.OpenInte
 		return market.OpenInterestEvent{}, fmt.Errorf("binance: openInterest %s: %w", symbol, err)
 	}
 	return market.OpenInterestEvent{Symbol: symbol, Time: time.UnixMilli(resp.Time).UTC(), OI: oi}, nil
+}
+
+// OpenInterestHist returns up to limit historical 5m open interest samples for
+// symbol, sorted oldest first (weight 1). limit <= 0 defaults to 30 and values
+// above maxOIHistPerRequest are capped.
+func (r *REST) OpenInterestHist(ctx context.Context, symbol string, limit int) ([]market.OpenInterestEvent, error) {
+	if limit <= 0 {
+		limit = 30
+	} else if limit > maxOIHistPerRequest {
+		limit = maxOIHistPerRequest
+	}
+	var rows []struct {
+		SumOpenInterest string `json:"sumOpenInterest"`
+		Timestamp       int64  `json:"timestamp"`
+	}
+	q := url.Values{"symbol": {symbol}, "period": {"5m"}, "limit": {strconv.Itoa(limit)}}
+	if err := r.get(ctx, "/futures/data/openInterestHist", q, 1, &rows); err != nil {
+		return nil, err
+	}
+	out := make([]market.OpenInterestEvent, 0, len(rows))
+	for i, row := range rows {
+		oi, err := strconv.ParseFloat(row.SumOpenInterest, 64)
+		if err != nil {
+			return nil, fmt.Errorf("binance: openInterestHist %s row %d: %w", symbol, i, err)
+		}
+		out = append(out, market.OpenInterestEvent{
+			Symbol: symbol,
+			Time:   time.UnixMilli(row.Timestamp).UTC(),
+			OI:     oi,
+		})
+	}
+	slices.SortStableFunc(out, func(a, b market.OpenInterestEvent) int { return a.Time.Compare(b.Time) })
+	return out, nil
 }
 
 // LongShort returns the latest 5m long/short ratio: kind "global" is the
